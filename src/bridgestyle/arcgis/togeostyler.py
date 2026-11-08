@@ -12,6 +12,7 @@ from .constants import (
     )
 from .expressions import convertExpression, convertWhereClause, processRotationExpression
 from .wkt_geometries import to_wkt
+from ..geostyler.custom_properties import WellKnownText
 
 
 _usedIcons = []
@@ -59,14 +60,18 @@ def processLayer(layer, options=None):
             and renderer.get("classBreakType") in ["GraduatedColor", "GraduatedSymbol"]
         ):
             rules.extend(processClassBreaksRenderer(renderer, options))
+        
+        elif renderer["type"] == "CIMChartRenderer":
+            rules.extend(processChartRenderer(renderer, options))
         else:
             _warnings.append("Unsupported renderer type: %s" % str(renderer))
             return geostyler
 
         if layer.get("labelVisibility", False):
+            numericFields = _numericFieldFormatPatterns(layer)
             for labelClass in layer.get("labelClasses", []):
                 rules.append(
-                    processLabelClass(labelClass, tolowercase)
+                    processLabelClass(labelClass, tolowercase, numericFields)
                 )
 
         rotation = _getSymbolRotationFromVisualVariables(renderer, tolowercase)
@@ -137,9 +142,143 @@ def processClassBreaksRenderer(renderer, options):
     return rules
 
 
-def processLabelClass(labelClass, tolowercase=False):
+def processChartRenderer(renderer, options):
+    rules = []
+
+    # Basic setup for chart renderer
+    to_lower = options.get("tolowercase", False)
+    fields = renderer.get("fieldNames", [])
+    norm_fields = [f.lower() if to_lower else f for f in fields]
+
+    if not norm_fields:
+        _warnings.append(
+            "CIMChartRenderer skipped: fieldNames list is empty; "
+            "chart cannot be generated."
+        )
+        return rules
+
+    symbol_layers = renderer.get("chartSymbol", {}).get("symbol", {}).get("symbolLayers", [])
+    chart_layer = next(
+        (
+            ly for ly in symbol_layers
+            if ly.get("type") in {"CIMPieChartMarker", "CIMBarChartMarker", "CIMStackedBarChartMarker"}
+        ),
+        None
+    )
+    if not chart_layer:
+        _warnings.append(
+            "CIMChartRenderer skipped: unsupported symbol layer "
+            "(only CIMPieChartMarker, CIMBarChartMarker, or CIMStackedBarChartMarker are handled)."
+        )
+        return rules
+
+    # Colors & opacities
+    fill_colors = []
+    opacities = []
+
+    for part in chart_layer.get("parts", []):
+        polygon_symbol = part.get("polygonSymbol", {})
+        fill_layer = next(
+            (
+                sl for sl in polygon_symbol.get("symbolLayers", [])
+                if sl.get("type") == "CIMSolidFill" and sl.get("enable", True)
+            ),
+            None,
+        )
+        color = fill_layer.get("color") if fill_layer else None
+        fill_colors.append(_processColor(color).lstrip("#") if color else "000000")
+        opacities.append(_processOpacity(color) if color else 1.0)
+
+    avg_opacity = sum(opacities) / len(opacities) if opacities else 1.0
+
+    # Build Image-Chart expression
+    total_expr = "(" + " + ".join(norm_fields) + ")"
+    expr_list = [f"${{100 * {fld} / {total_expr}}}" for fld in norm_fields]
+
+    if chart_layer["type"] == "CIMPieChartMarker":
+        chart_type = "p3"
+        chart_data = ",".join(expr_list)
+    elif chart_layer["type"] == "CIMBarChartMarker":
+        chart_type = "bvg"
+        chart_data = "|".join(expr_list)
+    else:  # CIMStackedBarChartMarker
+        chart_type = "bvs"
+        chart_data = "|".join(expr_list)
+
+    # Size clamping (Esri → Image‑Charts)
+    base_size = chart_layer.get("size", 40)
+    if chart_type in {"bvg", "bvs"}:
+        default_size = max(min(base_size + 10, 80), 48)
+    else:  # pie
+        default_size = max(min(base_size, 60), 32)
+
+    # Build image‑charts URL
+    chart_url = (
+        f"http://chart?"
+        f"cht={chart_type}"
+        f"&chd=t:{chart_data}"
+        f"&chco={','.join(fill_colors)}"
+        f"&chf=bg,s,FFFFFF00"
+    )
+
+    if chart_type == "p3":
+        # Rotation only on pie charts (chp) → prefer explicit rotation on the layer; else fall back to visual variable
+        rotation_fallback = _getSymbolRotationFromVisualVariables(renderer, to_lower)
+        rotation_deg = chart_layer.get("rotation", rotation_fallback or 0)
+        chp_deg = (rotation_deg + 180) % 360  # chp is clockwise from 3 o’clock, so add 180 deg
+        chp_rad = round(math.radians(chp_deg), 4)
+        chart_url += f"&chp={chp_rad}"
+    elif chart_type in {"bvg", "bvs"}:  # bar charts need bar‑width param
+        chart_url += "&chbh=a,1,2"
+
+    # Final symbolizer & rule
+    chart_symbolizer = {
+        "kind": "Icon",
+        "image": chart_url,
+        "size": default_size,
+        "opacity": round(avg_opacity, 2),
+        "format": "application/chart",
+    }
+
+    # Include base symbolizers if a baseSymbol is present
+    base_symbolizers = []
+    if "baseSymbol" in renderer:
+        base_symbolizers = processSymbolReference(renderer["baseSymbol"], options)
+
+    rules.append({
+        "name": "Chart",
+        "symbolizers": base_symbolizers + [chart_symbolizer],
+    })
+
+    return rules
+
+
+def _numericFieldFormatPatterns(layer):
+    """ Returns a dict of lowercased field name -> DecimalFormat pattern for the
+    fields of the given layer that have a numeric format in their description. """
+    patterns = {}
+    for field in layer.get("featureTable", {}).get("fieldDescriptions", []):
+        numberFormat = field.get("numberFormat")
+        if numberFormat and field.get("fieldName"):
+            decimals = 6
+            if numberFormat.get("roundingOption") == "esriRoundNumberOfDecimals":
+                decimals = numberFormat.get("roundingValue", 6)
+            pattern = "#" if decimals == 0 else "#." + "#" * decimals
+            patterns[field["fieldName"].lower()] = pattern
+    return patterns
+
+
+def _containsNewLine(expression):
+    if isinstance(expression, str):
+        return WellKnownText.NEW_LINE in expression
+    if isinstance(expression, list):
+        return any(_containsNewLine(item) for item in expression)
+    return False
+
+
+def processLabelClass(labelClass, tolowercase=False, numericFields=None):
     textSymbol = labelClass["textSymbol"]["symbol"]
-    expression = convertExpression(labelClass["expression"], labelClass["expressionEngine"], tolowercase)
+    expression = convertExpression(labelClass["expression"], labelClass["expressionEngine"], tolowercase, numericFields)
     fontFamily = textSymbol.get("fontFamilyName", "Arial")
     fontSize = _ptToPxProp(textSymbol, "height", 12, True)
     color = _extractFillColor(textSymbol["symbol"]["symbolLayers"])
@@ -158,6 +297,18 @@ def processLabelClass(labelClass, tolowercase=False):
         "size": fontSize,
         "weight": fontWeight,
     }
+
+    if _containsNewLine(expression):
+        # The expression breaks lines explicitly; don't let the renderer re-wrap it
+        symbolizer["autoWrap"] = 0
+    else:
+        stackingProps = labelClass.get("maplexLabelPlacementProperties", {}).get(
+            "labelStackingProperties", {}
+        )
+        maxCharsPerLine = stackingProps.get("maximumNumberOfCharsPerLine")
+        if maxCharsPerLine:
+            # Approximate the ArcGIS chars-per-line stacking limit in pixels
+            symbolizer["autoWrap"] = round(maxCharsPerLine * fontSize * 0.55)
 
     stdProperties = labelClass.get("standardLabelPlacementProperties", {})
     stdPlacementType = stdProperties.get("featureType")
@@ -250,7 +401,7 @@ def processUniqueValueGroup(fields, group, options):
     rules = []
     for clazz in group.get("classes", []):
         rule = {"name": clazz.get("label", "label")}
-        values = clazz["values"]
+        values = clazz.get("values", [])
         conditions = []
         ruleFilter = None
         for v in values:
@@ -271,6 +422,9 @@ def processUniqueValueGroup(fields, group, options):
                 )
             if scaleDenominator:
                 rule["scaleDenominator"] = scaleDenominator
+            rules.append(rule)
+        elif "symbol" in clazz:
+            rule["symbolizers"] = processSymbolReference(clazz["symbol"], options)
             rules.append(rule)
         for symbolRef in clazz.get("alternateSymbols", []):
             altRule = {"name": rule["name"]}
@@ -483,6 +637,128 @@ def _hatchMarkerForAngle(angle):
     ][quadrant]
 
 
+HATCH_TILE_MAX_PX = 256
+HATCH_MAX_PERIODS = 8
+HATCH_SUPERSAMPLE = 4
+
+
+def _bestPeriods(period):
+    """The whole number of periods, and its width in whole pixels, that rounds `period` the least."""
+    limit = max(1, min(HATCH_MAX_PERIODS, int(HATCH_TILE_MAX_PX // period)))
+    count = min(range(1, limit + 1), key=lambda n: abs(round(n * period) - n * period) / (n * period))
+    return count, max(1, round(count * period))
+
+
+def _hatchTileGeometry(rotation, separation, offsetX):
+    """
+    Size and line family of a seamless tile for a hatch the shape:// marks cannot draw, at the size
+    it is drawn, so GeoServer repeats it without scaling (scaling blurs thin lines and leaves a seam
+    wherever the scaled width is not a whole pixel).
+    Lines run at `rotation` degrees counterclockwise, `separation` px apart. They repeat every
+    separation/|sin| along x and separation/|cos| along y; the tile spans the whole number of those
+    periods that comes closest to whole pixels, and the lines are laid out from the rounded sides, so
+    the tile stays seamless and the angle and spacing move by a fraction of a degree and a pixel.
+    ArcGIS stores a hatch's offset as offsetX, the x component of the shift across the lines, so the
+    shift itself is offsetX/sin: every offset in the TAMA 70 lyrx comes out a round number that way
+    (1, 2 and 3 mm at 30°, whole points at 45° and 135°), and the ArcGIS server draws them so.
+    Returns (width, height, a, b, phase, periods): the lines are a*x + b*y = k + phase in tile
+    pixels, and `periods` is how many lines cross the tile along each axis together.
+    """
+    radians = math.radians(rotation)
+    sin, cos = math.sin(radians), math.cos(radians)
+    flat, upright = abs(sin) < 1e-9, abs(cos) < 1e-9
+    columns, tileWidth = _bestPeriods(separation if flat else separation / abs(sin))
+    rows, tileHeight = _bestPeriods(separation if upright else separation / abs(cos))
+    # Screen y points down, so a line turned counterclockwise has the normal (sin, cos).
+    a = 0 if flat else math.copysign(columns / tileWidth, sin)
+    b = 0 if upright else math.copysign(rows / tileHeight, cos)
+    shift = 0 if flat else offsetX / sin
+    phase = (shift * math.hypot(a, b)) % 1
+    return tileWidth, tileHeight, a, b, phase, (0 if flat else columns) + (0 if upright else rows)
+
+
+def _drawHatchTile(tileWidth, tileHeight, a, b, phase, periods, lineWidth, rgba):
+    from io import BytesIO
+    from PIL import Image, ImageDraw
+
+    ss = HATCH_SUPERSAMPLE
+    # Drawn on a 3x3 block and cut from its middle, so lines crossing a tile edge are not clipped.
+    canvas = Image.new("RGBA", (3 * tileWidth * ss, 3 * tileHeight * ss), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(canvas)
+    span = 3 * max(tileWidth, tileHeight) * ss
+    norm = math.hypot(a, b)
+    nx, ny = a / norm, b / norm
+    spacing = 1 / norm
+    # Over the 3x3 block a*x + b*y spans at most 3 * periods either side of 0.
+    reach = 3 * max(1, periods) + 1
+    for k in range(-reach, reach + 1):
+        # The point of the line nearest the block's origin, then a long segment along the line.
+        distance = (k + phase) * spacing * ss
+        cx, cy = nx * distance, ny * distance
+        draw.line(
+            [(cx - ny * span, cy + nx * span), (cx + ny * span, cy - nx * span)],
+            fill=rgba,
+            width=max(1, round(lineWidth * ss)),
+        )
+    tile = canvas.crop((tileWidth * ss, tileHeight * ss, 2 * tileWidth * ss, 2 * tileHeight * ss))
+    tile = tile.resize((tileWidth, tileHeight), Image.LANCZOS)
+    output = BytesIO()
+    tile.save(output, format="PNG")
+    return output.getvalue()
+
+
+def _hatchTileFill(layer, color, width, opacity):
+    """
+    A hatch at an angle other than a multiple of 45°, or shifted by offsetX, as an image tile.
+    The shape:// marks only come at four angles and cannot be shifted, so such a hatch would be
+    drawn at the nearest of those angles, and hatches stacked at different offsets to build one
+    banded pattern would all land on the same line. Returns None to keep the mark for every other
+    hatch, for a dashed hatch (the dash would need its own period along the tile) and when Pillow
+    is missing.
+    """
+    rotation = layer.get("rotation", 0) or 0
+    offset = layer.get("offsetX", 0) or 0
+    separation = pt_to_px(layer.get("separation", 0) or 0)
+    if (rotation % 45 == 0 and offset == 0) or separation <= 0 or width <= 0:
+        return None
+    if "dasharray" in _extractEffect(layer["lineSymbol"]["symbolLayers"][0]):
+        return None
+    try:
+        import PIL  # noqa: F401
+    except ImportError:
+        _warnings.append("Pillow is not installed; a rotated or shifted CIMHatchFill is drawn as a mark.")
+        return None
+
+    tileWidth, tileHeight, a, b, phase, periods = _hatchTileGeometry(rotation, separation, pt_to_px(offset))
+    r, g, bl = _hexToRGB(color)
+    alpha = round(255 * (opacity if opacity is not None else 1))
+    image = _drawHatchTile(tileWidth, tileHeight, a, b, phase, periods, width, (r, g, bl, alpha))
+
+    path = os.path.join(tempfile.gettempdir(), "bridgestyle", str(uuid.uuid4()).replace("-", ""))
+    os.makedirs(path, exist_ok=True)
+    iconFile = os.path.join(path, f"hatch-{uuid.uuid4()}.png")
+    with open(iconFile, "wb") as f:
+        f.write(image)
+    _usedIcons.append(iconFile)
+
+    return {
+        "kind": "Fill",
+        "opacity": 1.0,
+        "graphicFill": [
+            {
+                "opacity": 1.0,
+                "rotate": 0.0,
+                "kind": "Icon",
+                "color": None,
+                "image": iconFile,
+                "size": tileHeight,
+                "Z": 0,
+            }
+        ],
+        "Z": 0,
+    }
+
+
 def _esriFontToStandardSymbols(charindex):
     mapping = {
         33: "circle",
@@ -504,6 +780,43 @@ def _esriFontToStandardSymbols(charindex):
         )
         return "circle"
 
+
+def apply_color_substitution(image_data, substitutions):
+    try:
+        from PIL import Image
+        from io import BytesIO
+    except ImportError:
+        # Optional: emit logging warning instead of print
+        print("Warning: Pillow is not installed. Skipping color substitution.")
+        return image_data
+
+    try:
+        original_image = Image.open(BytesIO(image_data))
+        image = original_image.convert("RGBA")
+        pixels = image.load()
+
+        color_map = {}
+        for sub in substitutions:
+            old = _hexToRGB(_processColor(sub["oldColor"]))
+            new = _hexToRGB(_processColor(sub["newColor"]))
+            color_map[old] = new
+
+        width, height = image.size
+        for x in range(width):
+            for y in range(height):
+                r, g, b, a = pixels[x, y]
+                if (r, g, b) in color_map:
+                    nr, ng, nb = color_map[(r, g, b)]
+                    pixels[x, y] = (nr, ng, nb, a)
+
+        output = BytesIO()
+        # Use PNG as Python writes in BGR order, but Java cannot read it
+        image.save(output, format="PNG")
+        return output.getvalue()
+
+    except Exception as e:
+        print(f"Warning: Failed to apply color substitution: {e}")
+        return None
 
 def processSymbolLayer(layer, symboltype, options):
     replaceesri = options.get("replaceesri", False)
@@ -643,6 +956,10 @@ def processSymbolLayer(layer, symboltype, options):
         symbolLayers = layer["lineSymbol"]["symbolLayers"]
         color, width, opacity = _extractStroke(symbolLayers)
 
+        hatchTile = _hatchTileFill(layer, color, width, opacity)
+        if hatchTile:
+            return hatchTile
+
         # Use symbol and not rotation because rotation crops the line.
         wellKnowName = _hatchMarkerForAngle(rotation)
         if rotation % 45:
@@ -703,25 +1020,48 @@ def processSymbolLayer(layer, symboltype, options):
                     "bridgestyle",
                     str(uuid.uuid4()).replace("-", ""),
                 )
+                image = base64.decodebytes(data.encode())
+                colorSubstitutions = layer.get("colorSubstitutions")
+                if colorSubstitutions:
+                    image = apply_color_substitution(image, colorSubstitutions)
+                    ext = "png" # Color substitution requires PNG format
                 iconName = f"{str(uuid.uuid4())}.{ext}"
                 iconFile = os.path.join(path, iconName)
                 os.makedirs(path, exist_ok=True)
                 with open(iconFile, "wb") as f:
-                    f.write(base64.decodebytes(data.encode()))
+                    f.write(image)
                     _usedIcons.append(iconFile)
                 url = iconFile
 
         rotate = layer.get("rotation", 0)
         size = _ptToPxProp(layer, "height", _ptToPxProp(layer, "size", 0))
-        return {
-            "opacity": 1.0,
-            "rotate": 0.0,
-            "kind": "Icon",
-            "color": None,
-            "image": url,
-            "size": size,
-            "Z": 0,
-        }
+        if layer["type"] == "CIMPictureFill":
+            return {
+                "kind": "Fill",
+                "opacity": 1.0,
+                "graphicFill": [
+                    {
+                        "opacity": 1.0,
+                        "rotate": 0.0,
+                        "kind": "Icon",
+                        "color": None,
+                        "image": url,
+                        "size": size,
+                        "Z": 0,
+                    }
+                ],
+                "Z": 0,
+                }
+        else:
+            return {
+                "opacity": 1.0,
+                "rotate": 0.0,
+                "kind": "Icon",
+                "color": None,
+                "image": url,
+                "size": size,
+                "Z": 0,
+            }
     else:
         return None
 
@@ -773,10 +1113,11 @@ def _orientedMarkerAtEndOfLine(markerPlacement):
 
 
 def _extractOffset(symbolLayer):
-    # Arcgis looks to apply a strange factor.
+    # Offsets in ArcGIS are in points, but we need them in pixels. Also, they are orientated same as in SLD
+    # (x points to the right, y points up). Finally, Arcgis looks to apply a strange factor.
     offset_x = _ptToPxProp(symbolLayer, "offsetX", 0) * OFFSET_FACTOR
-    offset_y = _ptToPxProp(symbolLayer, "offsetY", 0) * OFFSET_FACTOR * -1
-    if offset_x == 0 and offset_y != 0:
+    offset_y = _ptToPxProp(symbolLayer, "offsetY", 0) * OFFSET_FACTOR
+    if offset_x == 0 and offset_y == 0:
         return None
     return [offset_x, offset_y]
 
@@ -832,9 +1173,16 @@ def _processColor(color):
         return "#%02x%02x%02x" % (int(r), int(g), int(b))
     elif color["type"] == "CIMGrayColor":
         return "#%02x%02x%02x" % (int(values[0]), int(values[0]), int(values[0]))
+    elif color["type"] == "CIMLABColor":
+        r, g, b = _lab2rgb(values)
+        return "#%02x%02x%02x" % (int(r), int(g), int(b))
     else:
         return "#000000"
-
+    
+def _hexToRGB(hex_string):
+    """Convert '#rrggbb' to (r, g, b) tuple."""
+    hex_string = hex_string.lstrip("#")
+    return tuple(int(hex_string[i:i+2], 16) for i in (0, 2, 4))    
 
 def _cmyk2Rgb(cmyk_array):
     c = cmyk_array[0]
@@ -876,6 +1224,72 @@ def _hsv2rgb(hsv_array):
     if i == 5:
         return (v, p, q)
 
+def _lab2rgb(lab_array):
+    """
+    Convert CIMLABColor values to RGB.
+    LAB values: [L, a, b, opacity] where L=0-100, a and b typically -128 to +127
+    """
+    L = lab_array[0]
+    a = lab_array[1] 
+    b = lab_array[2]
+    
+    # Convert LAB to XYZ
+    # Reference white D65
+    Xn = 95.047
+    Yn = 100.000
+    Zn = 108.883
+    
+    fy = (L + 16) / 116
+    fx = a / 500 + fy
+    fz = fy - b / 200
+    
+    # Convert to XYZ
+    epsilon = 0.008856
+    kappa = 903.3
+    
+    if fy ** 3 > epsilon:
+        Y = Yn * fy ** 3
+    else:
+        Y = Yn * (116 * fy - 16) / kappa
+        
+    if fx ** 3 > epsilon:
+        X = Xn * fx ** 3
+    else:
+        X = Xn * (116 * fx - 16) / kappa
+        
+    if fz ** 3 > epsilon:
+        Z = Zn * fz ** 3
+    else:
+        Z = Zn * (116 * fz - 16) / kappa
+    
+    # Convert XYZ to RGB (sRGB)
+    # Normalize to [0,1] range
+    X /= 100
+    Y /= 100
+    Z /= 100
+    
+    # sRGB matrix transformation
+    R = X * 3.2406 + Y * -1.5372 + Z * -0.4986
+    G = X * -0.9689 + Y * 1.8758 + Z * 0.0415
+    B = X * 0.0557 + Y * -0.2040 + Z * 1.0570
+    
+    # Gamma correction
+    def gamma_correct(c):
+        if c > 0.0031308:
+            return 1.055 * (c ** (1 / 2.4)) - 0.055
+        else:
+            return 12.92 * c
+    
+    R = gamma_correct(R)
+    G = gamma_correct(G)
+    B = gamma_correct(B)
+    
+    # Clamp to 0-255 range
+    R = max(0, min(255, R * 255))
+    G = max(0, min(255, G * 255))
+    B = max(0, min(255, B * 255))
+    
+    return (R, G, B)
 
 def _ptToPxProp(obj: dict, prop: str, defaultValue: Union[float, int], asFloat=True) -> Union[float, int]:
     """
